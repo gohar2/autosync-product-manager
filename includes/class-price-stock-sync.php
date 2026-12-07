@@ -472,6 +472,10 @@ class ASM_Price_Stock_Sync {
         $hash_updates = array();
         $hash_records = ASM_Hash_Manager::batch_get_hash_records($skus);
         
+                $zero_since_to_clear = array(); // SKUs where stock came back (zero_since must be cleared via direct UPDATE)
+        $products_to_block   = array(); // product_id => sku for products exceeding zero_stock threshold
+
+
         foreach ($skus as $sku) {
             if (!isset($product_data_map[$sku])) {
                 $stats['errors']++;
@@ -486,58 +490,92 @@ class ASM_Price_Stock_Sync {
                 continue;
             }
             
+                       // Extract existing hash record early (needed for zero_since logic in both skip and update paths)
+            $existing_hash_record = isset($hash_records[$sku]) ? $hash_records[$sku] : null;
+
+            // --- zero_since tracking ---
+            $inventory_raw      = isset($api_data->Inventory) ? $api_data->Inventory : '';
+            $inventory_int      = ($inventory_raw !== '') ? intval($inventory_raw) : null;
+            $current_zero_since = ($existing_hash_record && !empty($existing_hash_record->zero_since))
+                                    ? $existing_hash_record->zero_since
+                                    : null;
+
+            $zero_since_for_hash = 'unchanged'; // sentinel = omit from batch_save
+
+            if ($inventory_int !== null) {
+                if ($inventory_int === 0 && $current_zero_since === null) {
+                    // Stock hit 0 (or first run after deploy) → start the timer
+                    $zero_since_for_hash = current_time('mysql');
+                } elseif ($inventory_int > 0 && $current_zero_since !== null) {
+                    // Stock came back → schedule an explicit NULL clear (COALESCE cannot set NULL)
+                    $zero_since_to_clear[] = $sku;
+                }
+            }
+
+            // --- zero_stock_expired check (runs even when hash hasn't changed) ---
+            $zero_since_to_check = ($zero_since_for_hash !== 'unchanged') ? $zero_since_for_hash : $current_zero_since;
+            if (!empty($zero_since_to_check) && $inventory_int === 0 && isset($sku_to_product_id[$sku])) {
+                $zero_stock_days = intval(get_option('asm_zero_stock_days', 60));
+                $days_at_zero    = (time() - strtotime($zero_since_to_check)) / DAY_IN_SECONDS;
+                if ($days_at_zero > $zero_stock_days) {
+                    $products_to_block[$sku_to_product_id[$sku]] = $sku;
+                }
+            }
+
             // Check if hash matches
             $existing_hash = isset($existing_hashes[$sku]) ? $existing_hashes[$sku] : false;
             if ($existing_hash !== false && hash_equals($existing_hash, $new_price_stock_hash)) {
-                // Hash matches - skip
+                // Hash matches — no price/stock changes, skip update (zero_since already handled above)
                 $stats['skipped']++;
                 continue;
             }
-            
+
             // Check if product exists
             if (!isset($sku_to_product_id[$sku])) {
-                // Product doesn't exist locally - skip
                 $stats['skipped']++;
                 continue;
             }
-            
+
             $product_id = $sku_to_product_id[$sku];
-            
+
             // Prepare update data
-            $price = isset($api_data->Price) ? floatval($api_data->Price) : 0;
-            $inventory = isset($api_data->Inventory) ? $api_data->Inventory : '';
-            
+            $price     = isset($api_data->Price) ? floatval($api_data->Price) : 0;
+            $inventory = $inventory_raw; // already extracted above
+
             $products_to_update[$product_id] = array(
-                'sku' => $sku,
-                'price' => $price,
+                'sku'      => $sku,
+                'price'    => $price,
                 'inventory' => $inventory,
                 'new_hash' => $new_price_stock_hash
             );
-            
-            // Always queue a hash row so the next run can short-circuit on a match.
-            // If no record exists yet, seed one with an empty full hash; the next
-            // full sync will compute and persist the real one. batch_save_hashes
-            // preserves any existing real hash on duplicate key.
-            $existing_hash_record = isset($hash_records[$sku]) ? $hash_records[$sku] : null;
+
             if ($existing_hash_record) {
-                $hash_updates[] = array(
-                    'sku' => $sku,
-                    'hash' => $existing_hash_record->hash,
-                    'product_id' => $product_id,
-                    'product_type' => $existing_hash_record->product_type,
-                    'brand' => $existing_hash_record->brand,
+                $hash_entry = array(
+                    'sku'              => $sku,
+                    'hash'             => $existing_hash_record->hash,
+                    'product_id'       => $product_id,
+                    'product_type'     => $existing_hash_record->product_type,
+                    'brand'            => $existing_hash_record->brand,
                     'price_stock_hash' => $new_price_stock_hash
                 );
             } else {
-                $hash_updates[] = array(
-                    'sku' => $sku,
-                    'hash' => '',
-                    'product_id' => $product_id,
-                    'product_type' => $product_type,
-                    'brand' => isset($api_data->Brand) ? $api_data->Brand : null,
+                $hash_entry = array(
+                    'sku'              => $sku,
+                    'hash'             => '',
+                    'product_id'       => $product_id,
+                    'product_type'     => $product_type,
+                    'brand'            => isset($api_data->Brand) ? $api_data->Brand : null,
                     'price_stock_hash' => $new_price_stock_hash
                 );
             }
+
+            // Only attach zero_since to the hash entry when there is a real transition to record
+            if ($zero_since_for_hash !== 'unchanged') {
+                $hash_entry['zero_since'] = $zero_since_for_hash;
+            }
+
+            $hash_updates[] = $hash_entry;
+
         }
         
         if (empty($products_to_update)) {
@@ -640,9 +678,47 @@ class ASM_Price_Stock_Sync {
             ASM_Hash_Manager::batch_save_hashes($hash_data_for_save);
         }
         
+                // Clear zero_since for products that came back in stock.
+        // batch_save_hashes uses COALESCE which cannot set a column to NULL, so we do a direct UPDATE.
+        if (!empty($zero_since_to_clear)) {
+            $table_name = ASM_Hash_Manager::get_table_name();
+            $chunks = array_chunk($zero_since_to_clear, 100);
+            foreach ($chunks as $chunk) {
+                $placeholders = implode(',', array_fill(0, count($chunk), '%s'));
+                $wpdb->query(
+                    $wpdb->prepare(
+                        "UPDATE {$table_name} SET zero_since = NULL WHERE sku IN ({$placeholders})",
+                        $chunk
+                    )
+                );
+            }
+        }
+
+        // Block products that have exceeded the zero-stock threshold.
+        if (!empty($products_to_block)) {
+            $block_ids = array_keys($products_to_block);
+            $chunks    = array_chunk($block_ids, 100);
+            foreach ($chunks as $chunk) {
+                $ids_sql = implode(',', array_map('intval', $chunk));
+                $wpdb->query(
+                    "UPDATE {$wpdb->posts} SET post_status = 'private' WHERE ID IN ({$ids_sql})"
+                );
+            }
+            $block_meta = array();
+            foreach ($products_to_block as $product_id => $sku) {
+                $block_meta[] = array(
+                    'product_id' => $product_id,
+                    'meta_key'   => '_asm_block_reason',
+                    'meta_value' => 'zero_stock_expired'
+                );
+            }
+            self::bulk_insert_meta($block_meta, $wpdb->prefix);
+        }
+
         $stats['updated'] = count($products_to_update);
-        
+
         return $stats;
+
     }
 
     /**
@@ -738,7 +814,35 @@ class ASM_Price_Stock_Sync {
         // If no record exists yet, seed one with an empty full hash; the next full
         // sync will fill in the real one. save_hash preserves any existing real
         // hash when an empty value is passed.
-        $existing_hash_record = ASM_Hash_Manager::get_hash_record($sku);
+                $existing_hash_record = ASM_Hash_Manager::get_hash_record($sku);
+
+        // zero_since tracking
+        $current_zero_since = ($existing_hash_record && !empty($existing_hash_record->zero_since))
+                                ? $existing_hash_record->zero_since
+                                : null;
+        $zero_since_arg = 'unchanged';
+
+        if ($inventory !== '') {
+            $inventory_int = intval($inventory);
+            if ($inventory_int === 0 && $current_zero_since === null) {
+                $zero_since_arg = current_time('mysql');
+            } elseif ($inventory_int > 0 && $current_zero_since !== null) {
+                $zero_since_arg = null; // will clear via direct UPDATE below
+            }
+        }
+
+        // zero_stock_expired check
+        $zero_since_to_check = ($zero_since_arg !== 'unchanged') ? $zero_since_arg : $current_zero_since;
+        if (!empty($zero_since_to_check) && isset($inventory) && intval($inventory) === 0) {
+            $zero_stock_days = intval(get_option('asm_zero_stock_days', 60));
+            $days_at_zero    = (time() - strtotime($zero_since_to_check)) / DAY_IN_SECONDS;
+            if ($days_at_zero > $zero_stock_days) {
+                $product->set_status('private');
+                $product->save();
+                update_post_meta($product_id, '_asm_block_reason', 'zero_stock_expired');
+            }
+        }
+
         if ($existing_hash_record) {
             ASM_Hash_Manager::save_hash(
                 $sku,
@@ -746,7 +850,8 @@ class ASM_Price_Stock_Sync {
                 $product_id,
                 $existing_hash_record->product_type,
                 $existing_hash_record->brand,
-                $new_price_stock_hash
+                $new_price_stock_hash,
+                ($zero_since_arg === null) ? 'unchanged' : $zero_since_arg // skip null here; handled below
             );
         } else {
             ASM_Hash_Manager::save_hash(
@@ -755,11 +860,20 @@ class ASM_Price_Stock_Sync {
                 $product_id,
                 $product_type,
                 isset($api_data->Brand) ? $api_data->Brand : null,
-                $new_price_stock_hash
+                $new_price_stock_hash,
+                ($zero_since_arg === null) ? 'unchanged' : $zero_since_arg
             );
         }
 
+        // Clear zero_since for products that came back in stock (save_hash COALESCE cannot set NULL)
+        if ($zero_since_arg === null) {
+            global $wpdb;
+            $table_name = ASM_Hash_Manager::get_table_name();
+            $wpdb->update($table_name, array('zero_since' => null), array('sku' => $sku), array('%s'), array('%s'));
+        }
+
         return 'updated';
+
     }
 
     /**

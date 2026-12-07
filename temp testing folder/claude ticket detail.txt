@@ -1,0 +1,15 @@
+Background Context
+When a supplier discontinues a part, AutoSync doesn't get notified — the part just disappears from the supplier file, and AutoSync sets its inventory to 0 but keeps the last known price.
+There's no discontinued flag for tires, so the Status field can't help detect them.
+Wheels are fine — discontinued wheels are already excluded from API results via the "Active only" key, so the existing "missing from API" rule (#4) handles them.
+UpdatedAt is useless for stock tracking — it reflects when the catalog record was last edited, not when inventory changed. Example: a product with 462 in stock and a dropped product both show the same UpdatedAt date.
+What He Wants Changed
+Replace the old Rule #2 (stale zero stock) with a self-tracked zero-stock timer:
+
+Add a zero_since column to the hash table.
+When inventory drops from >0 to 0 → record the current timestamp in zero_since.
+When inventory goes back above 0 → clear zero_since.
+Block the product with reason zero_stock_expired if it has been continuously at 0 for more than N days (N is a configurable setting, defaulting to 60 days).
+For products already at 0 when this feature ships → set zero_since to the deploy date on the first run (not some old date), so they don't all get blocked immediately on deploy. Dustin will handle the existing stale ones via a separate one-time cleanup list.
+In Short
+Instead of relying on AutoSync's UpdatedAt field (which doesn't track stock), the system needs to track zero-stock duration itself using a new column, and block products that have been out of stock for 60+ days continuously.

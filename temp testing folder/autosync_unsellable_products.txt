@@ -1,0 +1,200 @@
+The client is asking you to improve the **AutoSync Product Manager** so that products that cannot be sold are automatically blocked and eventually removed from the store.
+
+In simple terms, the system should make sure customers only see products that are actually available and sellable.
+
+Let's break down what Dustin is saying.
+
+## **1. What is the main purpose of this ticket?**
+
+Some products in AutoSync may become unsellable for different reasons:
+
+- A product has no price.
+- A product has been out of stock for too long.
+- A product no longer exists in the AutoSync API.
+- A product has been discontinued or removed by the supplier.
+
+The client wants the system to detect these products, block them from being sold, and automatically remove them according to the existing ticket rules.
+
+## **2. Understanding the updated rule #2 (most important change)**
+
+Originally, the client wanted to use AutoSync's `UpdatedAt` field to determine whether a product's inventory was stale.
+
+However, AutoSync clarified that `UpdatedAt` does not track inventory changes. It only tracks when the catalog record was updated.
+
+For example:
+
+- Product A has 462 items in stock.
+- Its `UpdatedAt` date is July 31, 2026.
+- Product B has disappeared from the supplier's file and has zero inventory.
+- Its `UpdatedAt` date is also July 31, 2026.
+
+Both products have the same date, even though their inventory situations are completely different.
+
+**Conclusion:** You cannot use `UpdatedAt` to determine how long a product has been out of stock.
+
+Instead, Dustin wants you to track this yourself.
+
+## **3. What does the new zero_since column do?**
+
+You need to add a new database column called:
+
+`zero_since`
+
+This column will store the date and time when a product's inventory first becomes zero.
+
+Here is how it should work:
+
+**Scenario 1: Product goes out of stock**
+
+1. **Product has 10 items in stock**
+
+   Sellable
+2. **Inventory becomes 0**
+
+   Save the current date and time in `zero_since`.
+3. **Product remains out of stock**
+
+   Keep the original `zero_since` date. Do not reset it every time the sync runs.
+4. **Product reaches more than 60 consecutive days at zero stock**
+
+   Block product
+
+   Set the blocking reason to `zero_stock_expired`.
+
+**Scenario 2: Product comes back in stock**
+
+1. Product has zero inventory and an existing `zero_since` date.
+2. Supplier updates inventory to 15.
+3. Clear `zero_since` because the product is back in stock.
+
+   Product can be sold again
+
+**Important:** The 60-day period must be consecutive. If the product comes back in stock, the counter resets.
+
+## **4. What about products that are already out of stock?**
+
+This is another important requirement.
+
+Imagine you deploy this feature today, and your database already contains 500 products with zero inventory.
+
+You should NOT immediately block all 500 products.
+
+Instead:
+
+- On the first run after deployment, set `zero_since` to the deployment date for products that already have zero inventory.
+- Start counting the 60 days from that date.
+- Products will only be blocked after exceeding the configured threshold.
+
+Dustin will separately handle older products through a one-time cleanup list.
+
+## **5. The 60-day period must be configurable**
+
+The client doesn't want 60 days hardcoded.
+
+You need a setting for the number of days.
+
+| Setting                      | Default value        |
+| ---------------------------- | -------------------- |
+| Zero-stock expiration period | 60 days              |
+| Blocking reason              | `zero_stock_expired` |
+
+For example:
+
+- If the setting is 30 days, block after more than 30 consecutive days at zero.
+- If the setting is 60 days, block after more than 60 consecutive days at zero.
+- If the setting is 90 days, block after more than 90 consecutive days at zero.
+
+## **6. What about discontinued products?**
+
+AutoSync explained two different behaviors:
+
+**Tires:**
+
+- Suppliers don't notify AutoSync when a tire is discontinued.
+- The tire simply disappears from the supplier's file.
+- AutoSync sets its inventory to zero.
+- The last known price remains in the record.
+- There is no discontinued status available for tires.
+
+That's why your `zero_since` tracking is necessary.
+
+**Wheels:**
+
+- Wheels have discontinued tracking.
+- AutoSync's API is configured to return Active wheels only.
+- Discontinued wheels are already excluded from API results.
+- Therefore, the existing missing-from-API rule (#4) handles discontinued wheels.
+
+No additional changes are needed for wheels.
+
+## **7. What happens to UpdatedAt?**
+
+Dustin says:
+
+- You no longer need to add `i-updatedAt` to the API calls for this feature.
+- You can keep it if it is useful for the review list.
+- Do not use it to calculate how long a product has been out of stock.
+
+## **8. What exactly do you need to implement?**
+
+Here is your development checklist:
+
+**Implementation progress**
+
+0/11 completed
+
+Add a zero_since column to the product hash table.
+
+Track when inventory changes from above 0 to 0.
+
+Store the current timestamp when inventory first becomes zero.
+
+Keep zero_since unchanged while inventory remains zero.
+
+Clear zero_since when inventory becomes greater than zero.
+
+Add a configurable zero-stock expiration setting with a default of 60 days.
+
+Block products after they have been at zero for more than the configured number of consecutive days.
+
+Use zero_stock_expired as the blocking reason.
+
+On the first run after deployment, initialize zero_since for existing zero-stock products using the deployment date.
+
+Keep the existing missing-from-API rule for discontinued wheels.
+
+Do not use UpdatedAt to determine inventory age.
+
+## **9. Simple example of the complete functionality**
+
+Imagine a tire called `Michelin Defender`.
+
+| Date   | Inventory | zero_since | Status   |
+| ------ | --------- | ---------- | -------- |
+| Jan 1  | 20        | NULL       | Sellable |
+| Jan 5  | 0         | Jan 5      | Sellable |
+| Jan 20 | 0         | Jan 5      | Sellable |
+| Feb 20 | 0         | Jan 5      | Sellable |
+| Mar 7  | 0         | Jan 5      | Blocked  |
+
+Once it has been at zero for more than 60 consecutive days, the system blocks it.
+
+If inventory becomes 10 on February 20 instead, `zero_since` is cleared and the product remains sellable.
+
+## **The most important thing to understand**
+
+Dustin has **not changed the entire ticket**. He has only changed rule #2.
+
+Previously:
+
+\- Use AutoSync's `UpdatedAt` field to identify stale inventory.
+
+Now:
+
+- Track inventory changes yourself using `zero_since`.
+- Block products after more than 60 consecutive days at zero inventory.
+- Allow the 60-day threshold to be configured.
+
+**Everything else in the original ticket remains unchanged.**
+
+In short, your main backend work is to implement inventory-zero tracking, automatic expiration, and product blocking without accidentally blocking products that have only recently gone out of stock.
