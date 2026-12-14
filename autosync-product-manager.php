@@ -4,7 +4,7 @@
  * Plugin Name: AutoSync Product Manager
  * Plugin URI: https://wordpress-1649893-6713087.cloudwaysapps.com
  * Description: Simple product synchronization from AutoSync Studio API using external cron endpoints and extra product deletion functionality.
- * Version: 6.6
+ * Version: 6.7
  * Author: Syed
  * Author URI: https://wordpress-1649893-6713087.cloudwaysapps.com
  * Requires at least: 5.8
