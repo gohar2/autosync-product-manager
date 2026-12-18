@@ -1,0 +1,28 @@
+# AutoSync Product Manager: keep logs and backups out of the browser.
+# Applies only to this plugin folder.
+
+# Block logs, log archives and lock files
+# (asm-cron-external.log, .1.gz/.2.gz/.3.gz, .lock, asm-debug.log)
+<FilesMatch "\.(log|gz|lock)$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+# Block backup copies of PHP files (they would show source code as plain text)
+<FilesMatch "\.(php--|php==|bak|old|orig)$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+# Don't list folder contents
+Options -Indexes
