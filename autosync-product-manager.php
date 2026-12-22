@@ -23,6 +23,30 @@ define('ASM_VERSION', '0.0.9');
 define('ASM_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('ASM_PLUGIN_URL', plugin_dir_url(__FILE__));
 
+// Memory limit for long syncs (cron runners and URL endpoints). Change it here, or override it
+// per site in wp-config.php, e.g. define('ASM_SYNC_MEMORY_LIMIT', '2048M');
+if (!defined('ASM_SYNC_MEMORY_LIMIT')) {
+    define('ASM_SYNC_MEMORY_LIMIT', '1024M');
+}
+
+if (!function_exists('asm_raise_memory_limit')) {
+    /**
+     * Raise PHP's memory limit to $limit. Never lowers it, so a higher value given on the
+     * command line (php -d memory_limit=...) or by the server is kept.
+     *
+     * @param string $limit e.g. '1024M'. Defaults to ASM_SYNC_MEMORY_LIMIT.
+     */
+    function asm_raise_memory_limit($limit = ASM_SYNC_MEMORY_LIMIT) {
+        $current = ini_get('memory_limit');
+        if ($current === '-1' || $current === false) {
+            return; // unlimited, or not readable
+        }
+        if ($limit === '-1' || wp_convert_hr_to_bytes($current) < wp_convert_hr_to_bytes($limit)) {
+            @ini_set('memory_limit', $limit);
+        }
+    }
+}
+
 /**
  * Main Plugin Class
  */
@@ -247,7 +271,7 @@ class AutoSync_Product_Manager
 
         // Set execution limits
         @set_time_limit(0);
-        @ini_set('memory_limit', '512M');
+        asm_raise_memory_limit();
         @ini_set('max_execution_time', '0');
         @ini_set('max_input_time', '0');
 
@@ -273,7 +297,7 @@ class AutoSync_Product_Manager
             header('Content-Type: application/json');
             echo json_encode(array(
                 'success' => true,
-                'message' => 'Price/Stock sync completed',
+                'message' => !empty($stats['skipped']) ? $stats['message'] : 'Price/Stock sync completed',
                 'stats' => $stats,
                 'duration' => $duration,
                 'timestamp' => date('Y-m-d H:i:s')
@@ -386,7 +410,7 @@ class AutoSync_Product_Manager
 
             // Set execution limits
             @set_time_limit(0);
-            @ini_set('memory_limit', '1024M');
+            asm_raise_memory_limit();
             @ini_set('max_execution_time', '0');
             @ini_set('max_input_time', '0');
 
@@ -482,7 +506,7 @@ class AutoSync_Product_Manager
     {
         // Set execution limits for large syncs
         @set_time_limit(0);
-        @ini_set('memory_limit', '1024M');
+        asm_raise_memory_limit();
         @ini_set('max_execution_time', '0');
         @ini_set('max_input_time', '0');
 
@@ -916,7 +940,7 @@ class AutoSync_Product_Manager
 
         // Increase limits for batch processing
         @set_time_limit(300); // 5 minutes
-        @ini_set('memory_limit', '512M');
+        asm_raise_memory_limit('512M');
 
         // Get products data
         $products_json = isset($_POST['products']) ? $_POST['products'] : '';
@@ -2534,7 +2558,7 @@ class AutoSync_Product_Manager
             // Increase execution time limit for batch processing
             @set_time_limit(300); // 5 minutes per batch
             @ini_set('max_execution_time', '300');
-            @ini_set('memory_limit', '512M');
+            asm_raise_memory_limit('512M');
 
             $user_id = get_current_user_id();
             $transient_key = 'asm_bulk_delete_duplicates_' . $user_id;
@@ -2889,7 +2913,7 @@ class AutoSync_Product_Manager
             // Increase execution time limit for batch processing
             @set_time_limit(300); // 5 minutes per batch
             @ini_set('max_execution_time', '300');
-            @ini_set('memory_limit', '512M');
+            asm_raise_memory_limit('512M');
 
             // Load required class
             require_once ASM_PLUGIN_DIR . 'includes/class-price-stock-sync.php';

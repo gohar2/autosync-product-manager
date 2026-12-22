@@ -122,7 +122,13 @@ if (!function_exists('get_option')) {
 
 // Set execution limits for large syncs
 @set_time_limit(0); // No time limit
-@ini_set('memory_limit', '512M');
+// Raise to ASM_SYNC_MEMORY_LIMIT (1024M) but never lower it, so the crontab's
+// "php -d memory_limit=..." is kept. The helper lives in the main plugin file.
+if (function_exists('asm_raise_memory_limit')) {
+    asm_raise_memory_limit();
+} elseif (wp_convert_hr_to_bytes(ini_get('memory_limit')) < 1073741824 && ini_get('memory_limit') !== '-1') {
+    @ini_set('memory_limit', '1024M');
+}
 @ini_set('max_execution_time', '0');
 @ini_set('max_input_time', '0');
 
@@ -182,7 +188,25 @@ error_log("ASM Price/Stock Cron: Starting sync at {$timestamp}");
 // Run price/stock sync
 try {
     $stats = ASM_Price_Stock_Sync::sync_all_brands();
-    
+
+    // Another run holds the lock: report the skip plainly instead of a fake "completed" summary.
+    if (!empty($stats['skipped'])) {
+        $age = isset($stats['lock_age_minutes']) ? $stats['lock_age_minutes'] : '?';
+        $skip_msg = "ASM Price/Stock Cron: Skipped - another price/stock run holds the lock (lock is {$age} min old). Nothing was synced.";
+        if (php_sapi_name() === 'cli') {
+            echo "{$skip_msg}\n"; // goes to the cron log via >>
+        } else {
+            error_log($skip_msg);
+            echo json_encode(array(
+                'success' => true,
+                'skipped' => true,
+                'lock_age_minutes' => $age,
+                'message' => $stats['message'],
+            ), JSON_PRETTY_PRINT);
+        }
+        exit(0);
+    }
+
     $duration = round(microtime(true) - $start_time, 2);
     $end_timestamp = date('Y-m-d H:i:s');
     

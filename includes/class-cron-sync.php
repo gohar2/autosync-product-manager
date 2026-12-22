@@ -148,7 +148,7 @@ class ASM_Cron_Sync {
         
         @set_time_limit(0); // No time limit
         // Try to set memory limit to 1GB (1024M) for large syncs
-        @ini_set('memory_limit', '1024M');
+        asm_raise_memory_limit();
         // Also try WordPress function
         if (function_exists('wp_raise_memory_limit')) {
             wp_raise_memory_limit('admin');

@@ -30,6 +30,44 @@ class ASM_Price_Stock_Sync {
     const CRON_HOOK = 'asm_price_stock_sync_cron';
 
     /**
+     * Free in-memory caches after this many products in the cron sync loop.
+     */
+    const MEMORY_CLEANUP_EVERY = 200;
+
+    /**
+     * Products processed since the last free_memory() call.
+     */
+    private static $products_since_cleanup = 0;
+
+    /**
+     * Release memory that piles up during a long sync run.
+     *
+     * Only this process's in-memory copies are dropped: with a persistent object cache
+     * (Redis / Object Cache Pro) the stored cache is left untouched.
+     */
+    private static function free_memory() {
+        global $wpdb;
+
+        self::$products_since_cleanup = 0;
+
+        if (function_exists('wp_cache_supports') && wp_cache_supports('flush_runtime')) {
+            wp_cache_flush_runtime();
+        } elseif (!wp_using_ext_object_cache()) {
+            // Core's default cache lives only in memory, so a full flush only clears this process.
+            wp_cache_flush();
+        }
+
+        // With SAVEQUERIES on, $wpdb keeps every query string for the whole run.
+        if (defined('SAVEQUERIES') && SAVEQUERIES) {
+            $wpdb->queries = array();
+        }
+
+        if (function_exists('gc_collect_cycles')) {
+            gc_collect_cycles();
+        }
+    }
+
+    /**
      * Map a PHP error-type bitmask value to a short readable label for log notes.
      */
     private static function php_error_type_label($type) {
@@ -74,7 +112,11 @@ class ASM_Price_Stock_Sync {
 
                 error_log('AutoSync: Skipped — sync already running (' . $lock_age_minutes . ' min ago)');
                 ASM_Cron_Lock_Log::log_start($lock_state, $action_taken, $process_outcome, $lock_age_minutes, $notes);
-                return array('message' => 'Sync already in progress. Skipped.');
+                return array(
+                    'skipped'          => true,
+                    'lock_age_minutes' => $lock_age_minutes,
+                    'message'          => 'Sync already in progress. Skipped.',
+                );
             }
 
             unlink($lock_file); // stale lock — remove and continue
@@ -386,6 +428,12 @@ class ASM_Price_Stock_Sync {
                         //     'sku' => isset($api_data->PartNumber) ? $api_data->PartNumber : (isset($api_data->Pn) ? $api_data->Pn : 'unknown'),
                         //     'error' => $e->getMessage()
                         // ));
+                    }
+
+                    // Every product loaded/saved stays in the in-memory object cache for the rest of
+                    // this long CLI run, so free it regularly or memory grows until PHP is killed.
+                    if (++self::$products_since_cleanup >= self::MEMORY_CLEANUP_EVERY) {
+                        self::free_memory();
                     }
                 }
 
