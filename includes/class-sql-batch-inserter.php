@@ -2894,8 +2894,8 @@ class ASM_SQL_Batch_Inserter {
         }
         
         // Also clean taxonomy caches
-        clean_term_cache(null, 'product_cat');
-        clean_term_cache(null, 'product_tag');
+        clean_term_cache(array(), 'product_cat'); // array(), not null: null becomes a cache key Object Cache Pro rejects
+        clean_term_cache(array(), 'product_tag');
         
         // ASM_Logger::info('Term cache cleaned for products', array(
         //     'product_count' => count($product_ids)

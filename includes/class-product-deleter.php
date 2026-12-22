@@ -640,8 +640,8 @@ class ASM_Product_Deleter {
                 }
 
                 // Clean taxonomy caches
-                clean_term_cache(null, 'product_cat');
-                clean_term_cache(null, 'product_tag');
+                clean_term_cache(array(), 'product_cat');
+                clean_term_cache(array(), 'product_tag');
 
                 $results['success'] = true;
                 $results['deleted_count'] = $deleted_count;
