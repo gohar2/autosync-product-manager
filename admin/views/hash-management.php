@@ -85,6 +85,87 @@ if ($table_exists) {
             </table>
         </div>
 
+        <!-- Blocked Products Section (unsellable-product rules) -->
+        <?php
+        $asm_blocked_rows = $table_exists ? ASM_Hash_Manager::get_blocked_rows('', 300) : array();
+        ?>
+        <div class="asm-card" style="margin-top: 20px;">
+            <h2>Blocked Products</h2>
+            <p class="description">
+                Products blocked by the unsellable-product rules (and removed ones, which keep their row so the full sync does not recreate them).
+                "Clear block" lets the product come back on the next sync: a removed product is restored from the trash and its redirect deleted,
+                or recreated by the next full sync if it no longer exists. If the rule still applies, the product is blocked again.
+            </p>
+            <p>
+                <input type="text" id="asm-clear-block-sku" placeholder="SKU" class="regular-text" />
+                <button type="button" class="button asm-clear-block" data-sku-input="1">Clear block</button>
+                <span id="asm-clear-block-result" style="margin-left: 10px;"></span>
+            </p>
+            <?php if (empty($asm_blocked_rows)): ?>
+                <p>No blocked products.</p>
+            <?php else: ?>
+                <div style="max-height: 360px; overflow: auto; border: 1px solid #ddd; padding: 8px; background: #fff;">
+                    <table class="widefat striped">
+                        <thead>
+                            <tr><th>SKU</th><th>Brand</th><th>Reason</th><th>Blocked at</th><th>Removed at</th><th>Product</th><th></th></tr>
+                        </thead>
+                        <tbody>
+                            <?php foreach ($asm_blocked_rows as $asm_row): ?>
+                                <tr>
+                                    <td><?php echo esc_html($asm_row->sku); ?></td>
+                                    <td><?php echo esc_html($asm_row->brand); ?></td>
+                                    <td><code><?php echo esc_html($asm_row->block_reason); ?></code></td>
+                                    <td><?php echo esc_html($asm_row->blocked_at); ?></td>
+                                    <td><?php echo esc_html($asm_row->removed_at); ?></td>
+                                    <td>
+                                        <?php if (!empty($asm_row->product_id)): ?>
+                                            <a href="<?php echo esc_url(admin_url('post.php?post=' . intval($asm_row->product_id) . '&action=edit')); ?>" target="_blank">#<?php echo esc_html(intval($asm_row->product_id)); ?></a>
+                                        <?php endif; ?>
+                                    </td>
+                                    <td><button type="button" class="button button-small asm-clear-block" data-sku="<?php echo esc_attr($asm_row->sku); ?>">Clear block</button></td>
+                                </tr>
+                            <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                </div>
+                <?php if (count($asm_blocked_rows) >= 300): ?>
+                    <p class="description">Showing the 300 most recent. Use the SKU field for others.</p>
+                <?php endif; ?>
+            <?php endif; ?>
+        </div>
+        <script>
+        jQuery(function ($) {
+            $(document).on('click', '.asm-clear-block', function () {
+                var $btn = $(this);
+                var sku = $btn.data('sku-input') ? $.trim($('#asm-clear-block-sku').val()) : String($btn.data('sku'));
+                if (!sku) {
+                    $('#asm-clear-block-result').text('Enter a SKU.');
+                    return;
+                }
+                if (!window.confirm('Clear the block of ' + sku + '? The product comes back on the next sync.')) {
+                    return;
+                }
+                $btn.prop('disabled', true);
+                $('#asm-clear-block-result').text('Working...');
+                $.post(ajaxurl, {
+                    action: 'asm_clear_block',
+                    nonce: '<?php echo esc_js(wp_create_nonce('asm_nonce')); ?>',
+                    sku: sku
+                }).done(function (r) {
+                    var msg = r && r.data ? (r.data.message || r.data) : 'Done.';
+                    $('#asm-clear-block-result').text(msg);
+                    if (r && r.success && !$btn.data('sku-input')) {
+                        $btn.closest('tr').css('opacity', 0.4);
+                    }
+                }).fail(function () {
+                    $('#asm-clear-block-result').text('Request failed.');
+                }).always(function () {
+                    $btn.prop('disabled', false);
+                });
+            });
+        });
+        </script>
+
         <!-- Delete Extra Products Section -->
         <div class="asm-card" style="margin-top: 20px;">
             <h2>Delete Extra Products</h2>

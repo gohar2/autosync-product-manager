@@ -104,6 +104,7 @@ class AutoSync_Product_Manager
         require_once ASM_PLUGIN_DIR . 'includes/class-image-downloader.php';
         require_once ASM_PLUGIN_DIR . 'includes/class-email-notifier.php';
         require_once ASM_PLUGIN_DIR . 'includes/class-slack-notifier.php';
+        require_once ASM_PLUGIN_DIR . 'includes/class-unsellable-remover.php';
 
         $this->api_client = new ASM_API_Client();
     }
@@ -172,6 +173,20 @@ class AutoSync_Product_Manager
 
         // Remove any WP-Cron events scheduled by older plugin versions.
         add_action('init', array($this, 'disable_internal_cron_events'), 1);
+
+        // Apply hash table schema changes after a file update (activation hook does not run then).
+        add_action('init', array('ASM_Hash_Manager', 'maybe_upgrade'), 5);
+
+        // Unsellable-product rules
+        add_filter('woocommerce_is_purchasable', array($this, 'block_purchase_of_blocked_products'), 20, 2);
+        add_action('template_redirect', array('ASM_Unsellable_Remover', 'handle_redirect'), 1);
+        add_action('wp_ajax_asm_clear_block', array($this, 'ajax_clear_block'));
+        add_action('wp_ajax_asm_remove_due_now', array($this, 'ajax_remove_due_now'));
+
+        // Cron stability: stale-lock age 180 -> 200 (one time) and the hourly 4-hour check
+        add_action('init', array($this, 'maybe_raise_stale_lock_minutes'), 6);
+        add_action('init', array($this, 'schedule_health_check'), 20);
+        add_action('asm_health_check', array($this, 'run_health_check'));
 
         // Handle activation redirect
         add_action('admin_init', array($this, 'handle_activation_redirect'));
@@ -577,6 +592,21 @@ class AutoSync_Product_Manager
         ));
         register_setting('asm_sync_settings', 'asm_slack_enabled');
 
+        // Unsellable product rules (own group, so saving other forms never resets them)
+        register_setting('asm_block_settings', 'asm_zero_stock_days', array(
+            'type' => 'integer',
+            'default' => 60,
+            'sanitize_callback' => array($this, 'sanitize_zero_stock_days')
+        ));
+        register_setting('asm_block_settings', 'asm_block_report_only', array(
+            'sanitize_callback' => array($this, 'sanitize_block_report_only')
+        ));
+        register_setting('asm_block_settings', 'asm_remove_after_days', array(
+            'type' => 'integer',
+            'default' => 30,
+            'sanitize_callback' => array($this, 'sanitize_remove_after_days')
+        ));
+
         // Set defaults
         if (false === get_option('asm_product_import_mode')) {
             add_option('asm_product_import_mode', 'both');
@@ -619,8 +649,131 @@ class AutoSync_Product_Manager
     }
 
     /**
+     * Sanitize "block after days at 0 stock" (N). Falls back to 60.
+     */
+    public function sanitize_zero_stock_days($value)
+    {
+        $days = absint($value);
+        return $days > 0 ? $days : 60;
+    }
+
+    /**
+     * Sanitize report-only checkbox to '1' or '0'.
+     */
+    public function sanitize_block_report_only($value)
+    {
+        return ((string) $value === '1') ? '1' : '0';
+    }
+
+    /**
+     * Sanitize "remove after days blocked". 0 = remove on the next daily check. Falls back to 30.
+     */
+    public function sanitize_remove_after_days($value)
+    {
+        if ($value === '' || $value === null || !is_numeric($value) || (int) $value < 0) {
+            return 30;
+        }
+        return absint($value);
+    }
+
+    /**
+     * Blocked products can never be added to the cart (also covers a product whose stock
+     * status another plugin changed while it is blocked).
+     */
+    public function block_purchase_of_blocked_products($purchasable, $product)
+    {
+        if ($purchasable && is_object($product) && method_exists($product, 'get_meta')
+            && (string) $product->get_meta('_asm_block_reason') !== '') {
+            return false;
+        }
+        return $purchasable;
+    }
+
+    /**
+     * One-time: the stale-lock age was set to the cron interval (180 min). Raise it to 200
+     * so a long but healthy run is not treated as crashed (client request).
+     */
+    public function maybe_raise_stale_lock_minutes()
+    {
+        if (get_option('asm_stale_minutes_raised')) {
+            return;
+        }
+        $value = get_option('asm_lock_stale_minutes', '');
+        if (is_numeric($value) && (int) $value >= 180 && (int) $value < 200) {
+            update_option('asm_lock_stale_minutes', 200);
+        }
+        update_option('asm_stale_minutes_raised', time(), false);
+    }
+
+    /**
+     * Schedule the hourly "no successful run in 4 hours" check.
+     */
+    public function schedule_health_check()
+    {
+        if (!wp_next_scheduled('asm_health_check')) {
+            wp_schedule_event(time() + HOUR_IN_SECONDS, 'hourly', 'asm_health_check');
+        }
+    }
+
+    /**
+     * Hourly WP-Cron callback.
+     */
+    public function run_health_check()
+    {
+        require_once ASM_PLUGIN_DIR . 'includes/class-price-stock-sync.php';
+        ASM_Price_Stock_Sync::health_check();
+    }
+
+    /**
+     * AJAX: clear the block of a SKU (Hash Management). The product comes back on the next sync.
+     */
+    public function ajax_clear_block()
+    {
+        check_ajax_referer('asm_nonce', 'nonce');
+
+        if (!current_user_can('manage_options')) {
+            wp_send_json_error('Unauthorized');
+        }
+
+        $sku = isset($_POST['sku']) ? sanitize_text_field(wp_unslash($_POST['sku'])) : '';
+        if ($sku === '') {
+            wp_send_json_error('SKU is required');
+        }
+
+        require_once ASM_PLUGIN_DIR . 'includes/class-unsellable-remover.php';
+        $result = ASM_Unsellable_Remover::clear_block($sku);
+
+        if ($result['success']) {
+            wp_send_json_success($result);
+        }
+        wp_send_json_error($result['message']);
+    }
+
+    /**
+     * AJAX: remove the blocked products that are due now (approved list). Up to 200 per call.
+     */
+    public function ajax_remove_due_now()
+    {
+        check_ajax_referer('asm_nonce', 'nonce');
+
+        if (!current_user_can('manage_options')) {
+            wp_send_json_error('Unauthorized');
+        }
+
+        $ignore_brake = !empty($_POST['ignore_brake']) && $_POST['ignore_brake'] === '1';
+
+        require_once ASM_PLUGIN_DIR . 'includes/class-unsellable-remover.php';
+        $result = ASM_Unsellable_Remover::run_manual($ignore_brake);
+
+        if ($result['success']) {
+            wp_send_json_success($result);
+        }
+        wp_send_json_error($result['message']);
+    }
+
+    /**
      * Sanitize webhook URL setting
-     * 
+     *
      * @param string $value The webhook URL value to sanitize
      * @return string Sanitized webhook URL
      */
@@ -1522,6 +1675,7 @@ class AutoSync_Product_Manager
 
         // Clear plugin-owned WP-Cron events on deactivation.
         self::clear_internal_cron_events();
+        wp_clear_scheduled_hook('asm_health_check');
 
         // Drop hash table on deactivation
         ASM_Hash_Manager::drop_table();
@@ -3614,8 +3768,9 @@ class AutoSync_Product_Manager
         $sku = get_post_meta($post_id, '_sku', true);
 
         if (!empty($sku)) {
-            // Delete hash for this SKU
-            ASM_Hash_Manager::delete_hash($sku);
+            // Delete hash for this SKU. Blocked / removed SKUs keep their row (with no product ID)
+            // so the next full sync does not recreate them, e.g. when the trash is emptied.
+            ASM_Hash_Manager::delete_hash_unless_blocked($sku);
 
             // Log the hash deletion
             // ASM_Logger::info('Hash deleted on product deletion', array(

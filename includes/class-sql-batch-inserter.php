@@ -236,6 +236,25 @@ class ASM_SQL_Batch_Inserter {
             // Update skus_to_lookup to only include products that need processing
             $skus_to_lookup = $products_to_process;
         }
+
+        // SKUs removed by the unsellable-product rules are never recreated or updated
+        // (only "Clear block" on the Hash Management screen brings them back)
+        if (!empty($skus_to_lookup)) {
+            $asm_removed_skus = ASM_Hash_Manager::get_removed_skus($skus_to_lookup);
+            if (!empty($asm_removed_skus)) {
+                $asm_removed_lookup = array_flip($asm_removed_skus);
+                $asm_kept = array();
+                foreach ($skus_to_lookup as $asm_sku) {
+                    if (isset($asm_removed_lookup[$asm_sku])) {
+                        unset($product_hashes[$asm_sku]);
+                        $skipped++;
+                    } else {
+                        $asm_kept[] = $asm_sku;
+                    }
+                }
+                $skus_to_lookup = $asm_kept;
+            }
+        }
         
         // Step 2.5: PRE-REGISTER ALL ATTRIBUTES AND BATCH PROCESS TERMS (PERFORMANCE OPTIMIZATION)
         // Collect all unique attribute names and values across all products
@@ -534,6 +553,21 @@ class ASM_SQL_Batch_Inserter {
             }
         }
 
+        // Products blocked by the unsellable-product rules: keep their backorders setting
+        // (the full sync would otherwise turn backorders back on and undo the block).
+        $asm_blocked_ids = array();
+        $asm_existing_ids = array_filter(array_map('intval', array_values($existing_products)));
+        if (!empty($asm_existing_ids)) {
+            $asm_blocked_ids_sql = implode(',', $asm_existing_ids);
+            $asm_blocked_rows = $wpdb->get_col(
+                "SELECT post_id FROM {$wpdb->postmeta}
+                 WHERE meta_key = '_asm_block_reason' AND post_id IN ({$asm_blocked_ids_sql})"
+            );
+            if (!empty($asm_blocked_rows)) {
+                $asm_blocked_ids = array_flip(array_map('intval', $asm_blocked_rows));
+            }
+        }
+
         // Step 5: Categorize products and prepare data (with cached category/tag lookups)
         $category_cache = array(); // Cache for category lookups
         $tag_cache = array(); // Cache for tag lookups
@@ -551,6 +585,16 @@ class ASM_SQL_Batch_Inserter {
                 continue;
             }
             if (!$existing_id && $import_mode === 'update') {
+                $skipped++;
+                continue;
+            }
+
+            // No price (missing or 0): don't create a $0 product. The SKU goes on the review list and
+            // the product is created by a later full sync once AutoSync sends a price (empty hash on the row).
+            $asm_price_ok = isset($api_data->Price) && is_numeric($api_data->Price) && (float) $api_data->Price > 0;
+            if (!$existing_id && !$asm_price_ok && ASM_Hash_Manager::block_state_ready()) {
+                ASM_Hash_Manager::mark_sku_blocked_without_product($sku, 'no_price', $type, $api_data->Brand ?? null, current_time('mysql'));
+                unset($product_hashes[$sku]);
                 $skipped++;
                 continue;
             }
@@ -630,9 +674,27 @@ class ASM_SQL_Batch_Inserter {
             }
             
             // Store meta for bulk insert/update
+            $asm_is_blocked = $existing_id && isset($asm_blocked_ids[(int) $existing_id]);
+            $asm_has_inventory = isset($api_data->Inventory) && $api_data->Inventory !== '' && is_numeric($api_data->Inventory);
+            if (!$existing_id && !$asm_has_inventory) {
+                // New product without inventory data: track stock at 0 (backorders stay allowed)
+                // instead of "in stock" with no limit
+                $meta_fields['_manage_stock'] = 'yes';
+                $meta_fields['_stock'] = 0;
+                $meta_fields['_stock_status'] = 'onbackorder';
+            }
             foreach ($meta_fields as $meta_key => $meta_value) {
                 if ($meta_value === '' || $meta_value === null) {
                     continue;
+                }
+                if ($asm_is_blocked && in_array($meta_key, array('_backorders', '_manage_stock', '_stock_status', '_visibility'), true)) {
+                    continue; // blocked products keep backorders "no", stock tracking off, out of stock, hidden
+                }
+                if ($existing_id && !$asm_has_inventory && in_array($meta_key, array('_manage_stock', '_stock_status', '_stock'), true)) {
+                    continue; // Inventory missing from AutoSync: leave the existing product's stock as it is
+                }
+                if ($existing_id && !$asm_price_ok && in_array($meta_key, array('_regular_price', '_price'), true)) {
+                    continue; // a missing or 0 price never overwrites the current price
                 }
                 // Serialize arrays/objects for meta storage
                 if (is_array($meta_value) || is_object($meta_value)) {

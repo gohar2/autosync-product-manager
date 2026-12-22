@@ -378,6 +378,278 @@ if (!defined('ABSPATH')) {
                 </div>
                 */?>
             </div>
+
+            <!-- Unsellable Product Rules Section -->
+            <?php
+            require_once ASM_PLUGIN_DIR . 'includes/class-price-stock-sync.php';
+            require_once ASM_PLUGIN_DIR . 'includes/class-unsellable-remover.php';
+            $asm_report        = ASM_Price_Stock_Sync::get_zero_stock_report();
+            $asm_report_items  = $asm_report['items'];
+            $asm_report_only   = ASM_Price_Stock_Sync::is_report_only();
+            $asm_block_counts  = ASM_Hash_Manager::get_block_counts();
+            $asm_no_price_rows = ASM_Hash_Manager::get_blocked_rows(ASM_Price_Stock_Sync::BLOCK_REASON_NO_PRICE, 500);
+            $asm_removal_log   = ASM_Unsellable_Remover::get_log(500);
+            $asm_removal       = $asm_report['removal'];
+            $asm_reason_labels = array(
+                'no_price'           => 'No price (missing or 0)',
+                'zero_stock_expired' => 'At 0 stock for more than N days',
+                'discontinued'       => 'Discontinued (AutoSync Status)',
+                'missing_from_api'   => 'Not returned by AutoSync (2 completed runs)',
+            );
+            $asm_label = function ($reason) use ($asm_reason_labels) {
+                return isset($asm_reason_labels[$reason]) ? $asm_reason_labels[$reason] : $reason;
+            };
+            $asm_last_success = (int) get_option(ASM_Price_Stock_Sync::LAST_SUCCESS_OPTION, 0);
+            ?>
+            <div class="asm-card" style="margin-top: 20px;">
+                <h2>Unsellable Product Rules</h2>
+                <p class="description">
+                    A product is blocked (out of stock, backorders off, hidden from catalog and search, can't be added to the cart,
+                    reason in <code>_asm_block_reason</code>) when: its price is missing or 0; it has been at 0 inventory for more than
+                    the set number of days in a row; AutoSync returns Status discontinued; or AutoSync did not return it in 2 completed
+                    runs in a row for its brand. A blocked product is unblocked automatically when it is sellable again.
+                    Products blocked for the set number of days are moved to the trash with a 301 redirect (no-price blocks are never removed).
+                </p>
+
+                <form method="post" action="options.php">
+                    <?php settings_fields('asm_block_settings'); ?>
+
+                    <table class="form-table">
+                        <tr>
+                            <th scope="row">
+                                <label for="asm_zero_stock_days">Block after days at 0 stock</label>
+                            </th>
+                            <td>
+                                <input type="number"
+                                       min="1"
+                                       step="1"
+                                       id="asm_zero_stock_days"
+                                       name="asm_zero_stock_days"
+                                       value="<?php echo esc_attr(get_option('asm_zero_stock_days', 60)); ?>"
+                                       class="small-text" /> days
+                                <p class="description">Default 60. Counted from the day inventory dropped to 0 (products already at 0 on deploy count from the deploy date).</p>
+                            </td>
+                        </tr>
+                        <tr>
+                            <th scope="row">
+                                <label for="asm_remove_after_days">Remove after days blocked</label>
+                            </th>
+                            <td>
+                                <input type="number"
+                                       min="0"
+                                       step="1"
+                                       id="asm_remove_after_days"
+                                       name="asm_remove_after_days"
+                                       value="<?php echo esc_attr(ASM_Unsellable_Remover::get_remove_after_days()); ?>"
+                                       class="small-text" /> days
+                                <p class="description">Default 30. Checked once a day after a completed price/stock cron run. A run that would remove more than 1% of the catalog or 200 products removes nothing and alerts Slack.</p>
+                            </td>
+                        </tr>
+                        <tr>
+                            <th scope="row">
+                                <label for="asm_block_report_only">Report only</label>
+                            </th>
+                            <td>
+                                <!-- Hidden field ensures "0" is saved when checkbox is unchecked -->
+                                <input type="hidden" name="asm_block_report_only" value="0" />
+                                <label>
+                                    <input type="checkbox"
+                                           id="asm_block_report_only"
+                                           name="asm_block_report_only"
+                                           value="1"
+                                           <?php checked(get_option('asm_block_report_only', '1'), '1'); ?> />
+                                    Only count products that would be blocked or removed; do not change them
+                                </label>
+                                <p class="description">On by default. Turn off to start blocking and removing.</p>
+                            </td>
+                        </tr>
+                    </table>
+
+                    <?php submit_button(); ?>
+                </form>
+
+                <p>
+                    Last successful price/stock cron run:
+                    <strong><?php echo $asm_last_success ? esc_html(wp_date('Y-m-d H:i', $asm_last_success)) : 'not recorded yet'; ?></strong>
+                    (Slack is alerted when a run crashes and when more than 4 hours pass without a successful run).
+                </p>
+
+                <h3 style="margin-top: 20px;">Blocked now</h3>
+                <?php if (empty($asm_block_counts)): ?>
+                    <p>No products are blocked.</p>
+                <?php else: ?>
+                    <table class="widefat striped" style="max-width: 700px;">
+                        <thead><tr><th>Reason</th><th>Blocked</th><th>Removed</th></tr></thead>
+                        <tbody>
+                            <?php foreach ($asm_block_counts as $asm_reason => $asm_count): ?>
+                                <tr>
+                                    <td><?php echo esc_html($asm_label($asm_reason)); ?></td>
+                                    <td><?php echo esc_html(number_format_i18n($asm_count['blocked'])); ?></td>
+                                    <td><?php echo esc_html(number_format_i18n($asm_count['removed'])); ?></td>
+                                </tr>
+                            <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                <?php endif; ?>
+
+                <h3 style="margin-top: 20px;">Removal check</h3>
+                <?php if (empty($asm_removal)): ?>
+                    <p>Not run yet. It runs once a day at the end of a completed price/stock cron run.</p>
+                <?php else: ?>
+                    <p>
+                        Last check: <?php echo esc_html(isset($asm_removal['checked_at']) ? $asm_removal['checked_at'] : ''); ?>.
+                        <?php if (!empty($asm_removal['report_only'])): ?>
+                            Report only: <strong><?php echo esc_html(number_format_i18n((int) $asm_removal['due'])); ?></strong>
+                            product(s) would be blocked for a reason that leads to removal.
+                        <?php else: ?>
+                            <strong><?php echo esc_html(number_format_i18n((int) $asm_removal['due'])); ?></strong> product(s) were due,
+                            <strong><?php echo esc_html(number_format_i18n((int) $asm_removal['removed'])); ?></strong> removed.
+                        <?php endif; ?>
+                        Brake limit: <?php echo esc_html(number_format_i18n((int) $asm_removal['limit'])); ?>
+                        (catalog <?php echo esc_html(number_format_i18n((int) $asm_removal['catalog'])); ?>).
+                        <?php if (!empty($asm_removal['braked'])): ?>
+                            <strong style="color: #d63638;">
+                                <?php echo !empty($asm_removal['report_only']) ? 'The first removal would be stopped by the brake.' : 'Stopped by the mass-delete brake: nothing was removed.'; ?>
+                            </strong>
+                        <?php endif; ?>
+                    </p>
+                <?php endif; ?>
+                <?php if (!$asm_report_only): ?>
+                    <p>
+                        <button type="button" class="button" id="asm-remove-due-now">Remove due products now</button>
+                        <label style="margin-left: 10px;">
+                            <input type="checkbox" id="asm-remove-ignore-brake" value="1" />
+                            Ignore the mass-delete brake (approved list)
+                        </label>
+                        <span id="asm-remove-due-result" style="margin-left: 10px;"></span>
+                    </p>
+                    <p class="description">Removes up to 200 due products per click (no-price blocks are never removed).</p>
+                <?php endif; ?>
+
+                <h3 style="margin-top: 20px;">Report only: products that would be blocked</h3>
+                <?php if (empty($asm_report['updated_at'])): ?>
+                    <p>No report yet. It is filled by the next price/stock sync while report-only mode is on.</p>
+                <?php else: ?>
+                    <p>
+                        <strong><?php echo esc_html(number_format_i18n(count($asm_report_items))); ?></strong>
+                        product(s). Last updated: <?php echo esc_html($asm_report['updated_at']); ?>
+                    </p>
+                    <?php if (!empty($asm_report['by_reason'])): ?>
+                        <ul style="list-style: disc; margin-left: 20px;">
+                            <?php foreach ($asm_report['by_reason'] as $asm_reason => $asm_count): ?>
+                                <li><?php echo esc_html($asm_label($asm_reason)); ?>: <strong><?php echo esc_html(number_format_i18n($asm_count)); ?></strong></li>
+                            <?php endforeach; ?>
+                        </ul>
+                    <?php endif; ?>
+                    <?php if (!empty($asm_report_items)): ?>
+                        <div style="max-height: 260px; overflow: auto; border: 1px solid #ddd; padding: 8px; background: #fff;">
+                            <table class="widefat striped">
+                                <thead>
+                                    <tr><th>SKU</th><th>Reason</th><th>Product</th></tr>
+                                </thead>
+                                <tbody>
+                                    <?php foreach (array_slice($asm_report_items, 0, 500, true) as $asm_sku => $asm_item): ?>
+                                        <tr>
+                                            <td><?php echo esc_html($asm_sku); ?></td>
+                                            <td><?php echo esc_html($asm_label($asm_item['reason'])); ?></td>
+                                            <td>
+                                                <?php if ($asm_item['product_id']): ?>
+                                                    <a href="<?php echo esc_url(admin_url('post.php?post=' . intval($asm_item['product_id']) . '&action=edit')); ?>" target="_blank">
+                                                        #<?php echo esc_html(intval($asm_item['product_id'])); ?>
+                                                    </a>
+                                                <?php else: ?>
+                                                    not created
+                                                <?php endif; ?>
+                                            </td>
+                                        </tr>
+                                    <?php endforeach; ?>
+                                </tbody>
+                            </table>
+                        </div>
+                        <?php if (count($asm_report_items) > 500): ?>
+                            <p class="description">Showing the first 500.</p>
+                        <?php endif; ?>
+                    <?php endif; ?>
+                <?php endif; ?>
+
+                <h3 style="margin-top: 20px;">Review list: blocked for no price (never removed)</h3>
+                <?php if (empty($asm_no_price_rows)): ?>
+                    <p>None.</p>
+                <?php else: ?>
+                    <div style="max-height: 260px; overflow: auto; border: 1px solid #ddd; padding: 8px; background: #fff;">
+                        <table class="widefat striped">
+                            <thead><tr><th>SKU</th><th>Brand</th><th>Type</th><th>Blocked at</th><th>Product</th></tr></thead>
+                            <tbody>
+                                <?php foreach ($asm_no_price_rows as $asm_row): ?>
+                                    <tr>
+                                        <td><?php echo esc_html($asm_row->sku); ?></td>
+                                        <td><?php echo esc_html($asm_row->brand); ?></td>
+                                        <td><?php echo esc_html($asm_row->product_type); ?></td>
+                                        <td><?php echo esc_html($asm_row->blocked_at); ?></td>
+                                        <td>
+                                            <?php if (!empty($asm_row->product_id)): ?>
+                                                <a href="<?php echo esc_url(admin_url('post.php?post=' . intval($asm_row->product_id) . '&action=edit')); ?>" target="_blank">#<?php echo esc_html(intval($asm_row->product_id)); ?></a>
+                                            <?php else: ?>
+                                                not created
+                                            <?php endif; ?>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                <?php endif; ?>
+
+                <h3 style="margin-top: 20px;">Removed products</h3>
+                <?php if (empty($asm_removal_log)): ?>
+                    <p>None yet.</p>
+                <?php else: ?>
+                    <div style="max-height: 260px; overflow: auto; border: 1px solid #ddd; padding: 8px; background: #fff;">
+                        <table class="widefat striped">
+                            <thead><tr><th>Removed at</th><th>SKU</th><th>Product</th><th>Reason</th><th>Blocked at</th><th>301 from</th><th>301 to</th></tr></thead>
+                            <tbody>
+                                <?php foreach ($asm_removal_log as $asm_entry): ?>
+                                    <tr>
+                                        <td><?php echo esc_html($asm_entry['removed_at']); ?></td>
+                                        <td><?php echo esc_html($asm_entry['sku']); ?></td>
+                                        <td><?php echo esc_html($asm_entry['title'] !== '' ? $asm_entry['title'] : ('#' . intval($asm_entry['product_id']))); ?></td>
+                                        <td><?php echo esc_html($asm_label($asm_entry['reason'])); ?></td>
+                                        <td><?php echo esc_html($asm_entry['blocked_at']); ?></td>
+                                        <td><?php echo esc_html($asm_entry['source']); ?></td>
+                                        <td><?php echo $asm_entry['target'] !== '' ? '<a href="' . esc_url($asm_entry['target']) . '" target="_blank">' . esc_html($asm_entry['target']) . '</a>' : ''; ?></td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p class="description">A removal can be undone with "Clear block" on the Hash Management screen.</p>
+                <?php endif; ?>
+            </div>
+            <?php if (!$asm_report_only): ?>
+                <script>
+                jQuery(function ($) {
+                    $('#asm-remove-due-now').on('click', function () {
+                        var ignore = $('#asm-remove-ignore-brake').is(':checked');
+                        if (!window.confirm('Move the blocked products that are due to the trash (with 301 redirects)?' + (ignore ? '\n\nThe mass-delete brake is ignored.' : ''))) {
+                            return;
+                        }
+                        var $btn = $(this).prop('disabled', true);
+                        var $out = $('#asm-remove-due-result').text('Working...');
+                        $.post(ajaxurl, {
+                            action: 'asm_remove_due_now',
+                            nonce: '<?php echo esc_js(wp_create_nonce('asm_nonce')); ?>',
+                            ignore_brake: ignore ? '1' : '0'
+                        }).done(function (r) {
+                            $out.text(r && r.data ? (r.data.message || r.data) : 'Done.');
+                        }).fail(function () {
+                            $out.text('Request failed.');
+                        }).always(function () {
+                            $btn.prop('disabled', false);
+                        });
+                    });
+                });
+                </script>
+            <?php endif; ?>
         </div>
 
         <!-- Helper Tab -->

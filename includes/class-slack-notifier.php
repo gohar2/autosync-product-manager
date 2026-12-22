@@ -73,6 +73,35 @@ class ASM_Slack_Notifier {
     }
 
     /**
+     * Send a short alert (cron crash, no successful run, removal brake).
+     * Uses the same webhook and on/off setting as the sync notifications.
+     *
+     * @param string $title Short title
+     * @param string $text  Details
+     * @return bool Success status
+     */
+    public static function send_alert($title, $text = '') {
+        $enabled = get_option('asm_slack_enabled', '1');
+        if (empty($enabled) || $enabled === '0' || $enabled === 0) {
+            return false;
+        }
+
+        $webhook_url = get_option('asm_slack_webhook_url', '');
+        if (empty($webhook_url) || !filter_var($webhook_url, FILTER_VALIDATE_URL) || strpos($webhook_url, 'hooks.slack.com') === false) {
+            return false;
+        }
+
+        $site = wp_specialchars_decode(get_bloginfo('name'), ENT_QUOTES);
+        $message = ':rotating_light: *' . $title . '* (' . $site . ' - ' . home_url() . ')';
+        if ($text !== '') {
+            $message .= "\n" . $text;
+        }
+
+        $response = self::send_to_slack($webhook_url, array('text' => $message));
+        return $response['success'];
+    }
+
+    /**
      * Build Slack message payload
      *
      * @param string $sync_type Type of sync

@@ -36,6 +36,13 @@ class ASM_Product_Importer {
         return defined('ASM_OPTIMIZED_BATCH_MODE') && ASM_OPTIMIZED_BATCH_MODE === true;
     }
 
+    /**
+     * Price missing or 0 in the API data (block rule 1).
+     */
+    private function is_missing_price($api_data) {
+        return !isset($api_data->Price) || !is_numeric($api_data->Price) || (float) $api_data->Price <= 0;
+    }
+
     public function create_product($api_data, $image_urls = array(), $type = 'wheel') {
         // Always log product creation start with full API data
         $sku_field = ($type === 'tire') ? 'PartNumber' : 'Pn';
@@ -75,6 +82,11 @@ class ASM_Product_Importer {
                 // ));
             }
             return false;
+        }
+
+        // Removed by the unsellable-product rules: never recreate (only "Clear block" brings it back)
+        if (ASM_Hash_Manager::is_sku_removed($sku)) {
+            return 'skip';
         }
 
         // HASH-BASED CHANGE DETECTION
@@ -145,6 +157,12 @@ class ASM_Product_Importer {
             if ($import_mode === 'update') {
                 return false; // Skip if mode is update only
             }
+            // No price (missing or 0): don't create a $0 product. The SKU goes on the review list
+            // and the product is created by a later sync once AutoSync sends a price.
+            if (ASM_Hash_Manager::block_state_ready() && $this->is_missing_price($api_data)) {
+                ASM_Hash_Manager::mark_sku_blocked_without_product($sku, 'no_price', $type, $api_data->Brand ?? null, current_time('mysql'));
+                return 'skip';
+            }
             // Create new simple product
             $product = new WC_Product_Simple();
             if (!$product) {
@@ -193,34 +211,53 @@ class ASM_Product_Importer {
         ));
 
         $product->set_sku($sku);
-        $product->set_regular_price($product_price);
-        
+        // A missing or 0 price never overwrites the current price (the price/stock sync blocks it)
+        if (!$this->is_missing_price($api_data)) {
+            $product->set_regular_price($product_price);
+        }
+
+        // Products blocked by the unsellable-product rules keep their hidden visibility, backorders "no"
+        // and stock tracking off until the price/stock sync unblocks them.
+        $asm_is_blocked = $product_id && get_post_meta($product_id, '_asm_block_reason', true) !== '';
+
         // Set product visibility to visible (catalog and search)
-        $product->set_catalog_visibility('visible');
+        if (!$asm_is_blocked) {
+            $product->set_catalog_visibility('visible');
+        }
 
         // Handle inventory following parent plugin pattern
         $inventory = isset($api_data->Inventory) ? $api_data->Inventory : '';
 
-        if ($inventory !== '') {
+        if ($inventory !== '' && is_numeric($inventory)) {
             // Inventory value exists (could be 0 or positive number)
-            $product->set_manage_stock(true);
-            $product->set_stock_quantity($inventory);
-
-            if ($inventory == 0) {
-                // Explicitly set as out of stock when inventory is 0
-                $product->set_stock_status('outofstock');
+            if ($asm_is_blocked) {
+                $product->set_stock_quantity($inventory);
             } else {
-                // In stock when inventory is positive
-                $product->set_stock_status('instock');
+                $product->set_manage_stock(true);
+                $product->set_stock_quantity($inventory);
+
+                if ($inventory == 0) {
+                    // Explicitly set as out of stock when inventory is 0
+                    $product->set_stock_status('outofstock');
+                } else {
+                    // In stock when inventory is positive
+                    $product->set_stock_status('instock');
+                }
             }
+        } elseif (!$product_id) {
+            // New product without inventory data: track stock at 0 (backorders stay allowed)
+            // instead of "in stock" with no limit
+            $product->set_manage_stock(true);
+            $product->set_stock_quantity(0);
         } else {
-            // No inventory data - disable stock management
-            $product->set_manage_stock(false);
-            $product->set_stock_status('instock');
+            // Inventory missing from AutoSync: leave the existing product's stock as it is
+            error_log('AutoSync: Inventory missing from API for SKU ' . $sku . ' - stock left unchanged');
         }
 
-        // Set backorders to "Allow"
-        $product->set_backorders('yes');
+        // Set backorders to "Allow" (blocked products keep "no")
+        if (!$asm_is_blocked) {
+            $product->set_backorders('yes');
+        }
 
         // Set weight if available
         if (isset($api_data->Weight) && !empty($api_data->Weight)) {
@@ -404,8 +441,10 @@ class ASM_Product_Importer {
             update_post_meta($product_id, '_weight', floatval($api_data->Weight));
         }
 
-        // Set WooCommerce backorders meta field to "Allow"
-        update_post_meta($product_id, '_backorders', 'yes');
+        // Set WooCommerce backorders meta field to "Allow" (blocked products keep "no")
+        if (get_post_meta($product_id, '_asm_block_reason', true) === '') {
+            update_post_meta($product_id, '_backorders', 'yes');
+        }
 
         // Mark product as AutoSync product
         update_post_meta($product_id, '_is_autosync_product', 'yes');
@@ -494,8 +533,10 @@ class ASM_Product_Importer {
             update_post_meta($product_id, '_weight', floatval($api_data->Weight));
         }
 
-        // Set WooCommerce backorders meta field to "Allow"
-        update_post_meta($product_id, '_backorders', 'yes');
+        // Set WooCommerce backorders meta field to "Allow" (blocked products keep "no")
+        if (get_post_meta($product_id, '_asm_block_reason', true) === '') {
+            update_post_meta($product_id, '_backorders', 'yes');
+        }
 
         // Mark product as AutoSync product
         update_post_meta($product_id, '_is_autosync_product', 'yes');

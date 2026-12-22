@@ -211,9 +211,11 @@ class ASM_API_Client {
      * @param int $page_number Page number (default 1)
      * @param int $page_size Number of products per page (default 10)
      * @param int $brand_id Brand ID filter (optional)
+     * @param bool $include_status Also request Status and UpdatedAt (price/stock sync only; the full
+     *                             sync leaves them out so its product hashes do not change)
      * @return array|false Array with products and image URLs or false on failure
      */
-    public function get_wheels($page_number = 1, $page_size = 10, $brand_id = 0) {
+    public function get_wheels($page_number = 1, $page_size = 10, $brand_id = 0, $include_status = false) {
         // Use same parameters as parent plugin for complete data
         $params = array(
             'Source' => 'WP',
@@ -235,6 +237,11 @@ class ASM_API_Client {
         // Add brand ID filter if provided (using f-brandIds parameter)
         if (!empty($brand_id) && is_numeric($brand_id)) {
             $params['f-brandIds'] = intval($brand_id);
+        }
+
+        if ($include_status) {
+            $params['i-status'] = 'true';
+            $params['i-updatedAt'] = 'true';
         }
 
         $response = $this->get('/wheels', $params);
@@ -332,9 +339,11 @@ class ASM_API_Client {
      * @param int $page_number Page number (default 1)
      * @param int $page_size Number of products per page (default 10)
      * @param int $brand_id Brand ID filter (optional)
+     * @param bool $include_status Also request Status and UpdatedAt (price/stock sync only; the full
+     *                             sync leaves them out so its product hashes do not change)
      * @return array|false Array with products and image URLs or false on failure
      */
-    public function get_tires($page_number = 1, $page_size = 10, $brand_id = 0) {
+    public function get_tires($page_number = 1, $page_size = 10, $brand_id = 0, $include_status = false) {
         // Use same parameters as parent plugin for complete data
         $params = array(
             'Source' => 'WP',
@@ -354,6 +363,11 @@ class ASM_API_Client {
         // Add brand ID filter if provided (using f-brandIds parameter)
         if (!empty($brand_id) && is_numeric($brand_id)) {
             $params['f-brandIds'] = intval($brand_id);
+        }
+
+        if ($include_status) {
+            $params['i-status'] = 'true';
+            $params['i-updatedAt'] = 'true';
         }
 
         $response = $this->get('/tires', $params);
